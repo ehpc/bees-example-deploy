@@ -1,37 +1,23 @@
-name: Security dependency validation
+name: Dependency validation
 on:
-  push:
-    branches: [security/dependency-remediation]
   pull_request:
+  push:
+    branches: [master]
 permissions:
   contents: read
 jobs:
-  regenerate:
-    if: github.event_name == 'push' && github.actor != 'github-actions[bot]'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '14.4.0'
-      - run: npm update --package-lock-only --ignore-scripts --no-audit --no-fund
-      - uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const path = 'package-lock.json';
-            const content = fs.readFileSync(path).toString('base64');
-            const current = await github.rest.repos.getContent({ owner: context.repo.owner, repo: context.repo.repo, path, ref: context.ref });
-            if (current.data.content.replace(/\s/g, '') !== content) {
-              await github.rest.repos.createOrUpdateFileContents({ owner: context.repo.owner, repo: context.repo.repo, path, message: 'Regenerate dependency lockfile', content, sha: current.data.sha, branch: context.ref.replace('refs/heads/', '') });
-            }
   validate:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:6.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 6
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,3 +27,20 @@ jobs:
           node-version: '14.4.0'
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --check index.js
+      - name: Exercise application with MongoDB
+        env:
+          DB_URL: mongodb://127.0.0.1:27017/security_validation
+          PORT: '3010'
+        run: |
+          node index.js > /tmp/bees-smoke.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 20); do
+            if curl --silent --show-error --fail --max-time 5 http://127.0.0.1:3010/ > /tmp/bees-response; then
+              node -e 'const fs = require("fs"); const body = fs.readFileSync("/tmp/bees-response", "utf8"); if (!body.startsWith("HELLO! ")) process.exit(1); const bees = JSON.parse(body.slice(7)); if (!bees.some(bee => bee.test === 453545)) process.exit(1);'
+              exit 0
+            fi
+            sleep 2
+          done
+          cat /tmp/bees-smoke.log
+          exit 1
